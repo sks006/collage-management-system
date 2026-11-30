@@ -1,4 +1,4 @@
-# Dhaka Model College · Institutional Management System (SMS)
+# Institutional Management System (SMS)
 
 [![Next.js](https://img.shields.io/badge/Next.js-15.5-black?style=flat&logo=next.js)](https://nextjs.org/)
 [![NestJS](https://img.shields.io/badge/NestJS-10.4-e0234e?style=flat&logo=nestjs)](https://nestjs.com/)
