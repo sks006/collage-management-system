@@ -51,6 +51,12 @@ export const authService = {
       body: JSON.stringify(payload),
     }),
 
+  refresh: (refreshToken: string) =>
+    apiClient<{ user: any; accessToken: string; refreshToken: string }>("/auth/refresh", {
+      method: "POST",
+      body: JSON.stringify({ refreshToken }),
+    }),
+
   listRoleRequests: (status = "PENDING") =>
     apiClient<any[]>("/auth/role-requests", { params: { status } }),
 

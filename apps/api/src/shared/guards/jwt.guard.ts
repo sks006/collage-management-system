@@ -28,18 +28,30 @@ export class JwtAuthGuard implements CanActivate {
 
     try {
       const issuer = process.env.JWT_ISSUER || "http://localhost:8080/realms/sms";
+      const issuers = issuer.includes("localhost")
+        ? [issuer, issuer.replace("localhost", "127.0.0.1")]
+        : [issuer];
       const expectedAudience = process.env.JWT_AUDIENCE
         ? [process.env.JWT_AUDIENCE, "account", "sms-web"]
         : ["account", "sms-api", "sms-web"];
       const { payload } = await jwtVerify(token, this.getJWKS(), {
-        issuer,
+        issuer: issuers,
         audience: expectedAudience,
       });
+
+      const rawRoles: string[] = (payload as any).realm_access?.roles || [];
+      const institutionalRoles = rawRoles.filter((r) =>
+        ["ADMIN", "PRINCIPAL", "TEACHER", "OFFICE", "FINANCE", "STUDENT", "PARENT"].includes(r),
+      );
+      const filteredRoles =
+        institutionalRoles.length > 0
+          ? institutionalRoles
+          : rawRoles.filter((r) => !["offline_access", "uma_authorization"].includes(r) && !r.startsWith("default-roles-"));
 
       req.user = {
         id: payload.sub as string,
         email: (payload as any).email || "",
-        roles: (payload as any).realm_access?.roles || [],
+        roles: filteredRoles,
         name: (payload as any).name || "",
       };
       return true;

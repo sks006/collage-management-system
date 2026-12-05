@@ -22,10 +22,56 @@ export interface ApiRequestOptions extends RequestInit {
   skipDebugLog?: boolean;
   /** Optional explicit token override (useful in Server Actions) */
   token?: string | null;
+  /** Internal flag to prevent infinite refresh retry loops */
+  _retriedAfterRefresh?: boolean;
 }
 
 const isServer = typeof window === "undefined";
 const isDev = process.env.NODE_ENV !== "production";
+
+let activeRefreshPromise: Promise<string | null> | null = null;
+
+async function refreshBrowserAccessToken(): Promise<string | null> {
+  if (isServer || typeof window === "undefined") return null;
+
+  const refreshToken = localStorage.getItem("sms_refresh_token");
+  if (!refreshToken) return null;
+
+  if (!activeRefreshPromise) {
+    activeRefreshPromise = (async () => {
+      try {
+        const res = await fetch(`${window.location.origin}/api/v1/auth/refresh`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ refreshToken }),
+          credentials: "include",
+        });
+
+        if (!res.ok) return null;
+        const body = await res.json();
+        const data = body?.data && typeof body.data === "object" ? body.data : body;
+        if (data?.accessToken) {
+          localStorage.setItem("sms_access_token", data.accessToken);
+          if (data.refreshToken) {
+            localStorage.setItem("sms_refresh_token", data.refreshToken);
+          }
+          if (data.user) {
+            localStorage.setItem("sms_active_user", JSON.stringify(data.user));
+          }
+          document.cookie = `sms_access_token=${data.accessToken}; path=/; SameSite=Lax`;
+          return data.accessToken as string;
+        }
+        return null;
+      } catch {
+        return null;
+      } finally {
+        activeRefreshPromise = null;
+      }
+    })();
+  }
+
+  return activeRefreshPromise;
+}
 
 async function resolveAuthToken(explicitToken?: string | null): Promise<string | null> {
   if (explicitToken !== undefined) return explicitToken;
@@ -60,13 +106,14 @@ export async function apiClient<T>(
     skipDebugLog,
     token: explicitToken,
     headers: customHeaders,
+    _retriedAfterRefresh,
     ...fetchOptions
   } = options;
 
   // 1. Build target URL:
   //    - Server-side calls hit NestJS directly (process.env.API_URL)
   //    - Browser calls hit Next.js BFF proxy (/api/v1/*)
-  const serverBase = process.env["API_URL"] || "http://localhost:4000";
+  const serverBase = process.env["API_URL"] || "http://127.0.0.1:4000";
   const normalizedPath = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
   const url = isServer
     ? new URL(`${serverBase}/api/v1${normalizedPath}`)
@@ -139,8 +186,20 @@ export async function apiClient<T>(
         `HTTP ${response.status}: ${response.statusText}`;
 
       if (response.status === 401 && !isServer && !normalizedPath.startsWith("/auth/")) {
+        if (!_retriedAfterRefresh) {
+          const freshToken = await refreshBrowserAccessToken();
+          if (freshToken) {
+            return apiClient<T>(endpoint, {
+              ...options,
+              token: freshToken,
+              _retriedAfterRefresh: true,
+            });
+          }
+        }
+        localStorage.removeItem("sms_active_user");
         localStorage.removeItem("sms_access_token");
         localStorage.removeItem("sms_refresh_token");
+        document.cookie = "sms_access_token=; path=/; Max-Age=0; SameSite=Lax";
         window.location.href = "/login";
       }
 

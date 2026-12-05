@@ -43,6 +43,14 @@ export class AuthController {
   }
 
   /**
+   * Public: Exchange Keycloak refresh token for fresh access & refresh tokens
+   */
+  @Post('refresh')
+  refresh(@Body('refreshToken') refreshToken: string) {
+    return this.authService.refreshSession(refreshToken);
+  }
+
+  /**
    * Public: Resend 6-digit verification OTP
    */
   @Post('resend-otp')

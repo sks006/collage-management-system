@@ -72,10 +72,12 @@
         "http://localhost:3000/*",
         "http://localhost:3000/callback",
         "http://localhost:3000/api/auth/callback",
+        "http://127.0.0.1:3000/*",
+        "http://127.0.0.1:3000/callback",
         "http://0.0.0.0:3000/*",
         "http://0.0.0.0:3000/callback"
       ],
-      "webOrigins": ["http://localhost:3000", "http://0.0.0.0:3000", "+"]
+      "webOrigins": ["http://localhost:3000", "http://127.0.0.1:3000", "http://0.0.0.0:3000", "+"]
     }
   ]
 }

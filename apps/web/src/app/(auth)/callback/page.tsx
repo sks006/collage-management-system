@@ -18,6 +18,7 @@ function KeycloakCallbackContent() {
   const code = searchParams.get("code");
   const error = searchParams.get("error");
   const errorDescription = searchParams.get("error_description");
+  const exchangedCodeRef = React.useRef<string | null>(null);
 
   React.useEffect(() => {
     let isMounted = true;
@@ -39,79 +40,33 @@ function KeycloakCallbackContent() {
         return;
       }
 
+      if (exchangedCodeRef.current === code) {
+        return;
+      }
+      exchangedCodeRef.current = code;
+
       try {
-        const keycloakUrl = process.env.NEXT_PUBLIC_KEYCLOAK_URL || "http://localhost:8080";
-        const realm = process.env.NEXT_PUBLIC_KEYCLOAK_REALM || "sms";
-        const clientId = process.env.NEXT_PUBLIC_KEYCLOAK_CLIENT_ID || "sms-web";
         const origin = window.location.origin;
         const redirectUri = `${origin}/callback`;
 
-        // First attempt server-side BFF proxy exchange (/api/v1/auth/callback)
-        try {
-          const proxyData = await authService.callback({ code, redirectUri });
-          if (proxyData.user && isMounted) {
-            setSession(proxyData.user, proxyData.accessToken);
-            setStatus("success");
-            setStatusMessage("Successfully authenticated via Keycloak! Redirecting to dashboard...");
-            setTimeout(() => router.push("/"), 800);
-            return;
-          }
-        } catch {
-          // Continue to direct Keycloak exchange
+        // Exchange authorization code via BFF -> NestJS AuthService
+        const proxyData = await authService.callback({ code, redirectUri });
+        if (proxyData?.accessToken && proxyData?.user && isMounted) {
+          setSession(proxyData.user, proxyData.accessToken, proxyData.refreshToken);
+          setStatus("success");
+          setStatusMessage("Successfully authenticated via Keycloak! Redirecting to dashboard...");
+          setTimeout(() => router.push("/"), 500);
+          return;
         }
 
-        // Direct token exchange request
-        const tokenRes = await fetch(`${keycloakUrl}/realms/${realm}/protocol/openid-connect/token`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/x-www-form-urlencoded",
-          },
-          body: new URLSearchParams({
-            grant_type: "authorization_code",
-            client_id: clientId,
-            code,
-            redirect_uri: redirectUri,
-          }),
-        });
-
-        if (tokenRes.ok) {
-          const tokens = await tokenRes.json();
-          const accessToken = tokens.access_token;
-
-          // Decode JWT payload without external library
-          let payload: any = {};
-          try {
-            const base64Url = accessToken.split(".")[1];
-            const base64 = base64Url.replace(/-/g, "+").replace(/_/g, "/");
-            payload = JSON.parse(window.atob(base64));
-          } catch {
-            payload = {};
-          }
-
-          const user = {
-            id: payload.sub || "keycloak-user",
-            name: payload.name || payload.preferred_username || "Keycloak Authenticated User",
-            email: payload.email || "user@dhakamodel.edu.bd",
-            roles: payload.realm_access?.roles || ["ADMIN", "TEACHER"],
-            phone: payload.phone_number,
-          };
-
-          if (isMounted) {
-            setSession(user, accessToken);
-            setStatus("success");
-            setStatusMessage("Successfully authenticated via Keycloak! Redirecting to dashboard...");
-            setTimeout(() => router.push("/"), 800);
-          }
-        } else {
-          if (isMounted) {
-            setStatus("error");
-            setStatusMessage("Keycloak token exchange could not be completed.");
-          }
+        if (isMounted) {
+          setStatus("error");
+          setStatusMessage("Keycloak token exchange returned an incomplete session.");
         }
       } catch (err: any) {
         if (isMounted) {
           setStatus("error");
-          setStatusMessage(`Keycloak connection issue: ${err.message || "Failed to reach Keycloak server"}`);
+          setStatusMessage(err?.message || "Keycloak token exchange could not be completed.");
         }
       }
     }

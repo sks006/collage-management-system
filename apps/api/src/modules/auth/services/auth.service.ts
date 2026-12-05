@@ -422,10 +422,12 @@ export class AuthService {
         verified: true,
         status: 'ACTIVE',
         assignedRole: role,
-        tokens: {
-          accessToken: tokenData?.access_token || adminToken,
-          refreshToken: tokenData?.refresh_token || '',
-        },
+        tokens: tokenData
+          ? {
+              accessToken: tokenData.access_token,
+              refreshToken: tokenData.refresh_token || '',
+            }
+          : null,
         user: {
           id: insertedStudent?.id || record.keycloakUserId,
           email,
@@ -529,7 +531,7 @@ export class AuthService {
     const assignedRole = dto.assignedRole || existing.requestedRole;
     let updatedRecord: any = null;
 
-    const reviewerId = adminUser?.id || adminUser?.sub || 'usr-admin-default';
+    const reviewerId = adminUser?.id || adminUser?.sub || crypto.randomUUID();
 
     await this.db.transaction(async (tx) => {
       const [updated] = await tx
@@ -691,6 +693,87 @@ export class AuthService {
     };
   }
 
+  private async buildSessionFromTokens(
+    tokenData: any,
+    emailHint?: string,
+    requestedRole?: string,
+    auditAction = 'auth.login_keycloak',
+  ) {
+    let sub = '';
+    let tokenRoles: string[] = [];
+    let email = (emailHint || '').toLowerCase().trim();
+    let name = email ? email.split('@')[0] : 'Authenticated User';
+
+    try {
+      const base64Url = tokenData.access_token.split('.')[1];
+      const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+      const payload = JSON.parse(Buffer.from(base64, 'base64').toString('utf-8'));
+      sub = payload.sub || '';
+      tokenRoles = payload.realm_access?.roles || [];
+      if (payload.email) email = String(payload.email).toLowerCase().trim();
+      if (payload.name) name = payload.name;
+      else if (payload.preferred_username) name = payload.preferred_username;
+    } catch {}
+
+    let userRecord: any = null;
+    let roles = tokenRoles.filter((r) =>
+      ['ADMIN', 'PRINCIPAL', 'TEACHER', 'FINANCE', 'OFFICE', 'STUDENT', 'PARENT'].includes(r),
+    );
+
+    try {
+      if (email || sub) {
+        const [stf] = await this.db
+          .select()
+          .from(staff)
+          .where(or(eq(staff.email, email || ''), eq(staff.keycloakUserId, sub || '')))
+          .limit(1);
+        if (stf) {
+          userRecord = stf;
+          if (!roles.includes(stf.role)) roles.unshift(stf.role);
+          name = stf.nameEn || name;
+          if (!email) email = stf.email;
+        } else {
+          const [stu] = await this.db
+            .select()
+            .from(student)
+            .where(or(eq(student.email, email || ''), eq(student.keycloakUserId, sub || '')))
+            .limit(1);
+          if (stu) {
+            userRecord = stu;
+            if (!roles.includes('STUDENT')) roles.unshift('STUDENT');
+            name = stu.nameEn || name;
+            if (!email) email = stu.email || '';
+          }
+        }
+      }
+    } catch {}
+
+    if (roles.length === 0) {
+      roles = [requestedRole || 'USER'];
+    }
+
+    await this.auditService.log({
+      actorId: sub || email,
+      actorRole: roles[0],
+      action: auditAction,
+      resourceType: 'session',
+      resourceId: email || sub,
+    });
+
+    return {
+      success: true,
+      accessToken: tokenData.access_token,
+      refreshToken: tokenData.refresh_token,
+      expiresIn: tokenData.expires_in,
+      user: {
+        id: userRecord?.id || sub || email,
+        email,
+        roles,
+        name,
+      },
+    };
+  }
+
   /**
    * Public Login endpoint
    */
@@ -718,65 +801,13 @@ export class AuthService {
       tokenData = await res.json();
     } catch (err: any) {
       if (err instanceof HttpException) throw err;
-      throw new UnauthorizedException('Invalid email or password');
+      this.logger.error(`Keycloak login request failed: ${err.message}`);
+      throw new ServiceUnavailableException(
+        'Authentication service (Keycloak) is unreachable. Ensure Keycloak is running.',
+      );
     }
 
-    // Decode JWT payload sub and roles
-    let sub = '';
-    let tokenRoles: string[] = [];
-    let name = email.split('@')[0];
-    try {
-      const base64Url = tokenData.access_token.split('.')[1];
-      const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
-      const payload = JSON.parse(Buffer.from(base64, 'base64').toString('utf-8'));
-      sub = payload.sub || '';
-      tokenRoles = payload.realm_access?.roles || [];
-      if (payload.name) name = payload.name;
-    } catch {}
-
-    // Load profile from database
-    let userRecord: any = null;
-    let roles = tokenRoles.filter((r) => ['ADMIN', 'PRINCIPAL', 'TEACHER', 'FINANCE', 'OFFICE', 'STUDENT', 'PARENT'].includes(r));
-    try {
-      const [stf] = await this.db.select().from(staff).where(eq(staff.email, email)).limit(1);
-      if (stf) {
-        userRecord = stf;
-        if (!roles.includes(stf.role)) roles.unshift(stf.role);
-        name = stf.nameEn || name;
-      } else {
-        const [stu] = await this.db.select().from(student).where(eq(student.email, email)).limit(1);
-        if (stu) {
-          userRecord = stu;
-          if (!roles.includes('STUDENT')) roles.unshift('STUDENT');
-          name = stu.nameEn || name;
-        }
-      }
-    } catch {}
-
-    if (roles.length === 0) {
-      roles = [dto.requestedRole || 'USER'];
-    }
-
-    await this.auditService.log({
-      actorId: sub || email,
-      actorRole: roles[0],
-      action: 'auth.login_keycloak',
-      resourceType: 'session',
-      resourceId: email,
-    });
-
-    return {
-      success: true,
-      accessToken: tokenData.access_token,
-      refreshToken: tokenData.refresh_token,
-      expiresIn: tokenData.expires_in,
-      user: {
-        id: userRecord?.id || sub || email,
-        email,
-        roles,
-        name,
-      },
-    };
+    return this.buildSessionFromTokens(tokenData, email, dto.requestedRole, 'auth.login_keycloak');
   }
 
   /**
@@ -786,29 +817,72 @@ export class AuthService {
     const tokenUrl = `${this.keycloakUrl}/realms/${this.realm}/protocol/openid-connect/token`;
     const redirectUri = dto.redirectUri || 'http://localhost:3000/callback';
 
-    const res = await fetch(tokenUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        grant_type: 'authorization_code',
-        client_id: 'sms-web',
-        code: dto.code,
-        redirect_uri: redirectUri,
-      }),
-      signal: AbortSignal.timeout(5000),
-    });
+    let tokens: any;
+    try {
+      const res = await fetch(tokenUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          client_id: 'sms-web',
+          code: dto.code,
+          redirect_uri: redirectUri,
+        }),
+        signal: AbortSignal.timeout(5000),
+      });
 
-    if (!res.ok) {
-      throw new UnauthorizedException('OIDC authorization code exchange failed');
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        this.logger.warn(`Keycloak OIDC callback exchange failed (${res.status}): ${errBody}`);
+        throw new UnauthorizedException('OIDC authorization code exchange failed');
+      }
+
+      tokens = await res.json();
+    } catch (err: any) {
+      if (err instanceof HttpException) throw err;
+      throw new ServiceUnavailableException(
+        'Authentication service (Keycloak) is unreachable. Ensure Keycloak is running.',
+      );
     }
 
-    const tokens = await res.json();
-    return {
-      success: true,
-      accessToken: tokens.access_token,
-      refreshToken: tokens.refresh_token,
-      expiresIn: tokens.expires_in,
-    };
+    return this.buildSessionFromTokens(tokens, undefined, undefined, 'auth.oidc_callback');
+  }
+
+  /**
+   * Public Refresh Token Exchange
+   */
+  async refreshSession(refreshToken: string) {
+    if (!refreshToken) {
+      throw new UnauthorizedException('Refresh token is required.');
+    }
+
+    const tokenUrl = `${this.keycloakUrl}/realms/${this.realm}/protocol/openid-connect/token`;
+    let tokens: any;
+    try {
+      const res = await fetch(tokenUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'refresh_token',
+          client_id: 'sms-web',
+          refresh_token: refreshToken,
+        }),
+        signal: AbortSignal.timeout(5000),
+      });
+
+      if (!res.ok) {
+        throw new UnauthorizedException('Session expired. Please sign in again.');
+      }
+
+      tokens = await res.json();
+    } catch (err: any) {
+      if (err instanceof HttpException) throw err;
+      throw new ServiceUnavailableException(
+        'Authentication service (Keycloak) is unreachable. Ensure Keycloak is running.',
+      );
+    }
+
+    return this.buildSessionFromTokens(tokens, undefined, undefined, 'auth.token_refreshed');
   }
 
   /**

@@ -39,7 +39,7 @@ export default function DashboardPage() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <div className="flex items-center gap-2">
-            <h1 className="text-3xl font-bold tracking-tight">Welcome, {user?.name || "Dr. Rafiqul Islam"}</h1>
+            <h1 className="text-3xl font-bold tracking-tight">Welcome, {user?.name || "Authenticated User"}</h1>
             <Badge variant="outline" className="text-xs bg-primary/10 text-primary border-primary/20">
               {role}
             </Badge>

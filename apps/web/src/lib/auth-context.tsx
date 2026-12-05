@@ -31,13 +31,35 @@ interface AuthContextValue {
   verifyUserOtp: (data: { email: string; otp: string }) => Promise<any>;
   resendOtp: (email: string) => Promise<any>;
   logout: () => void;
-  setSession: (user: UserSession | null, token?: string | null) => void;
+  setSession: (user: UserSession | null, token?: string | null, refreshToken?: string | null) => void;
 }
 
 const AuthContext = React.createContext<AuthContextValue | null>(null);
 
 const STORAGE_KEY = "sms_active_user";
 const TOKEN_KEY = "sms_access_token";
+const REFRESH_TOKEN_KEY = "sms_refresh_token";
+const INSTITUTIONAL_ROLES = ["ADMIN", "PRINCIPAL", "TEACHER", "FINANCE", "OFFICE", "STUDENT", "PARENT"];
+
+function normalizeRoles(rawRoles?: string[], fallbackRole?: string): string[] {
+  const list = Array.isArray(rawRoles) ? rawRoles : [];
+  const filtered = list.filter((r) => INSTITUTIONAL_ROLES.includes(r));
+  if (filtered.length > 0) return filtered;
+  const cleaned = list.filter(
+    (r) => !["offline_access", "uma_authorization"].includes(r) && !r.startsWith("default-roles-"),
+  );
+  if (cleaned.length > 0) return cleaned;
+  return [fallbackRole || "USER"];
+}
+
+function syncAccessCookie(token: string | null) {
+  if (typeof document === "undefined") return;
+  if (token) {
+    document.cookie = `${TOKEN_KEY}=${token}; path=/; SameSite=Lax`;
+  } else {
+    document.cookie = `${TOKEN_KEY}=; path=/; Max-Age=0; SameSite=Lax`;
+  }
+}
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   // Initialize user to NULL strictly as required by specification
@@ -46,23 +68,36 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [isLoading, setIsLoading] = React.useState(true);
   const router = useRouter();
 
-  const setSession = React.useCallback((newUser: UserSession | null, accessToken?: string | null) => {
-    setUser(newUser);
-    if (typeof window !== "undefined") {
-      if (newUser) {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(newUser));
-      } else {
-        localStorage.removeItem(STORAGE_KEY);
+  const setSession = React.useCallback(
+    (newUser: UserSession | null, accessToken?: string | null, refreshToken?: string | null) => {
+      const normalizedUser = newUser
+        ? { ...newUser, roles: normalizeRoles(newUser.roles) }
+        : null;
+      setUser(normalizedUser);
+      if (typeof window !== "undefined") {
+        if (normalizedUser) {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(normalizedUser));
+        } else {
+          localStorage.removeItem(STORAGE_KEY);
+        }
+        if (accessToken) {
+          localStorage.setItem(TOKEN_KEY, accessToken);
+          setToken(accessToken);
+          syncAccessCookie(accessToken);
+        } else if (accessToken === null) {
+          localStorage.removeItem(TOKEN_KEY);
+          setToken(null);
+          syncAccessCookie(null);
+        }
+        if (refreshToken) {
+          localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+        } else if (refreshToken === null) {
+          localStorage.removeItem(REFRESH_TOKEN_KEY);
+        }
       }
-      if (accessToken) {
-        localStorage.setItem(TOKEN_KEY, accessToken);
-        setToken(accessToken);
-      } else if (accessToken === null) {
-        localStorage.removeItem(TOKEN_KEY);
-        setToken(null);
-      }
-    }
-  }, []);
+    },
+    [],
+  );
 
   // Hydrate user session from stored token & verify with live backend GET /api/v1/auth/me
   React.useEffect(() => {
@@ -70,11 +105,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     async function hydrate() {
       try {
-        const storedToken = typeof window !== "undefined" ? localStorage.getItem(TOKEN_KEY) : null;
-        const storedUser = typeof window !== "undefined" ? localStorage.getItem(STORAGE_KEY) : null;
+        let storedToken = typeof window !== "undefined" ? localStorage.getItem(TOKEN_KEY) : null;
+        const storedRefresh =
+          typeof window !== "undefined" ? localStorage.getItem(REFRESH_TOKEN_KEY) : null;
+
+        if (!storedToken && storedRefresh) {
+          try {
+            const refreshed = await authService.refresh(storedRefresh);
+            if (!isCancelled && refreshed?.accessToken) {
+              storedToken = refreshed.accessToken;
+              localStorage.setItem(TOKEN_KEY, refreshed.accessToken);
+              if (refreshed.refreshToken) {
+                localStorage.setItem(REFRESH_TOKEN_KEY, refreshed.refreshToken);
+              }
+              syncAccessCookie(refreshed.accessToken);
+            }
+          } catch {
+            localStorage.removeItem(REFRESH_TOKEN_KEY);
+          }
+        }
 
         if (storedToken) {
           setToken(storedToken);
+          syncAccessCookie(storedToken);
           // Verify with live backend via single gateway
           try {
             const data = await authService.me();
@@ -84,28 +137,48 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 id: u.id || u.sub || "user",
                 name: u.name || data.profile?.nameEn || u.email?.split("@")[0] || "User",
                 email: u.email || data.profile?.email || "",
-                roles: u.roles || (data.profile?.role ? [data.profile.role] : ["USER"]),
+                roles: normalizeRoles(u.roles, data.profile?.role),
                 phone: data.profile?.phone,
               };
               setUser(liveUser);
               localStorage.setItem(STORAGE_KEY, JSON.stringify(liveUser));
             }
           } catch {
-            // Stored token is invalid or expired
-            if (!isCancelled) {
+            // Try silent refresh once if access token expired
+            let recovered = false;
+            if (storedRefresh) {
+              try {
+                const refreshed = await authService.refresh(storedRefresh);
+                if (!isCancelled && refreshed?.accessToken && refreshed?.user) {
+                  recovered = true;
+                  setSession(refreshed.user, refreshed.accessToken, refreshed.refreshToken);
+                }
+              } catch {
+                recovered = false;
+              }
+            }
+
+            if (!recovered && !isCancelled) {
               setUser(null);
               setToken(null);
               localStorage.removeItem(STORAGE_KEY);
               localStorage.removeItem(TOKEN_KEY);
+              localStorage.removeItem(REFRESH_TOKEN_KEY);
+              syncAccessCookie(null);
             }
           }
-        } else if (storedUser) {
-          try {
-            const parsed = JSON.parse(storedUser);
-            if (!isCancelled) setUser(parsed);
-          } catch {}
+        } else {
+          // Never trust stale sms_active_user without a valid access token
+          if (typeof window !== "undefined") {
+            localStorage.removeItem(STORAGE_KEY);
+            syncAccessCookie(null);
+          }
+          if (!isCancelled) {
+            setUser(null);
+            setToken(null);
+          }
         }
-      } catch (err) {
+      } catch {
         // Network or parse issue
       } finally {
         if (!isCancelled) setIsLoading(false);
@@ -117,7 +190,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return () => {
       isCancelled = true;
     };
-  }, []);
+  }, [setSession]);
 
   const loginWithKeycloak = React.useCallback(() => {
     const keycloakUrl = process.env.NEXT_PUBLIC_KEYCLOAK_URL || "http://localhost:8080";
@@ -136,19 +209,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const json = await authService.login({ email, password, requestedRole: role });
 
       if (json.user && json.accessToken) {
-        setSession(json.user, json.accessToken);
+        setSession(json.user, json.accessToken, json.refreshToken || null);
         router.push("/");
         return;
       }
 
       if (json.accessToken) {
         const authedUser: UserSession = {
-          id: json.user?.id || `usr-${Buffer.from(email).toString("base64").substring(0, 8)}`,
+          id: json.user?.id || email,
           email,
           name: json.user?.name || email.split("@")[0],
           roles: json.user?.roles || [role],
         };
-        setSession(authedUser, json.accessToken);
+        setSession(authedUser, json.accessToken, json.refreshToken || null);
         router.push("/");
       }
     },
@@ -189,7 +262,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     async (data: { email: string; otp: string }) => {
       const json = await authService.verifyOtp(data);
       if (json.tokens?.accessToken && json.user) {
-        setSession(json.user, json.tokens.accessToken);
+        setSession(json.user, json.tokens.accessToken, json.tokens.refreshToken || null);
       }
       return json;
     },
@@ -201,14 +274,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const logout = React.useCallback(() => {
-    setUser(null);
-    setToken(null);
-    if (typeof window !== "undefined") {
-      localStorage.removeItem(STORAGE_KEY);
-      localStorage.removeItem(TOKEN_KEY);
-    }
+    setSession(null, null, null);
     router.push("/login");
-  }, [router]);
+  }, [router, setSession]);
 
   return (
     <AuthContext.Provider
